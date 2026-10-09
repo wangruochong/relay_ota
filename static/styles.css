@@ -189,9 +189,34 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round
 .section-heading h3 { margin: 0 0 5px; font-size: 13px; }
 .section-heading p { margin: 0; color: var(--muted); font-size: 10px; }
 .path-input-wrap { position: relative; }
+.path-input-line { display: flex; align-items: center; gap: 8px; }
+.path-input-line .input-wrap { flex: 1; min-width: 0; }
 .path-input-wrap .input-wrap { height: 43px; }
 .path-input-wrap .input-wrap svg { width: 17px; height: 17px; }
 .path-input-wrap input { font-size: 12px; }
+.path-input-wrap .input-wrap.is-disabled {
+  border-color: #dfe4e2;
+  background: #f1f3f2;
+  box-shadow: none;
+  color: #9da7a4;
+}
+.path-input-wrap .input-wrap.is-disabled svg { color: #9da7a4; }
+.path-input-wrap input:disabled {
+  color: #9da7a4;
+  -webkit-text-fill-color: #9da7a4;
+  cursor: not-allowed;
+  background: transparent;
+}
+.path-input-wrap input:disabled::placeholder { color: #aab3b0; opacity: 1; }
+.path-refresh-button { position: relative; flex: 0 0 auto; width: 40px; height: 40px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 50%; color: var(--green); background: transparent; box-shadow: none; cursor: pointer; transition: color .15s, opacity .15s; }
+.path-refresh-button svg { width: 26px; height: 26px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.9; }
+.path-refresh-button::after { content: attr(data-tooltip); position: absolute; right: 0; bottom: calc(100% + 8px); z-index: 3; width: max-content; padding: 6px 9px; border-radius: 6px; color: white; background: #263330; box-shadow: 0 5px 14px rgba(23,35,33,.16); font-size: 10px; font-weight: 600; line-height: 1; pointer-events: none; opacity: 0; transform: translateY(3px); transition: opacity .15s, transform .15s; }
+.path-refresh-button:hover { color: #0c6656; }
+.path-refresh-button:hover::after, .path-refresh-button:focus-visible::after { opacity: 1; transform: translateY(0); }
+.path-refresh-button:focus-visible { outline: 2px solid rgba(19,124,104,.2); outline-offset: 2px; }
+.path-refresh-button:disabled { opacity: .55; cursor: wait; transform: none; }
+.path-refresh-button.is-refreshing svg { animation: path-refresh-spin 1s linear infinite; }
+@keyframes path-refresh-spin { to { transform: rotate(360deg); } }
 .path-input-wrap .input-wrap.path-input-required { animation: path-required-attention 2s ease-out; }
 @keyframes path-required-attention {
   0% { border-color: #d74545; box-shadow: 0 0 0 5px rgba(201,52,52,.2); }

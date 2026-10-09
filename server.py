@@ -49,6 +49,7 @@ CONFIG_PATH = BASE_DIR / "jobs.json"
 SESSION_COOKIE = "ota_session"
 SESSION_TTL_SECONDS = 12 * 60 * 60
 GIT_TIMEOUT_SECONDS = 300
+RESOURCE_REFRESH_TIMEOUT_SECONDS = 20 * 60
 COMPILE_TIMEOUT_SECONDS = 60 * 60
 JENKINS_TIMEOUT_SECONDS = 30
 JENKINS_POLL_INTERVAL_SECONDS = 3
@@ -105,9 +106,23 @@ def init_db() -> None:
                 UNIQUE(job_id, build_number)
             );
 
+            CREATE TABLE IF NOT EXISTS resource_refreshes (
+                operation_id TEXT PRIMARY KEY,
+                job_id TEXT NOT NULL,
+                repo_root TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('running','success','failed')),
+                step TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                error_message TEXT,
+                log_path TEXT NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_builds_job_id ON builds(job_id, id DESC);
             CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON sessions(expires_at);
             CREATE INDEX IF NOT EXISTS idx_sessions_account ON sessions(account);
+            CREATE INDEX IF NOT EXISTS idx_resource_refreshes_repo_status
+                ON resource_refreshes(repo_root, status, started_at DESC);
             PRAGMA user_version = 3;
             """
         )
@@ -160,8 +175,146 @@ def recover_interrupted_builds() -> None:
                WHERE status IN ('queued', 'running', 'cancelling')""",
             (utc_now(),),
         )
+        conn.execute(
+            """UPDATE resource_refreshes
+               SET status='failed', finished_at=?,
+                   error_message='服务器重启，资源仓库刷新已中断',
+                   step='刷新中断'
+               WHERE status='running'""",
+            (utc_now(),),
+        )
 
 
+def _resource_refresh_snapshot(row: sqlite3.Row) -> Dict[str, Any]:
+    return {
+        "operation_id": row["operation_id"],
+        "job_id": row["job_id"],
+        "status": row["status"],
+        "step": row["step"],
+        "started_at": row["started_at"],
+        "finished_at": row["finished_at"],
+        "error": row["error_message"] or None,
+    }
+
+
+def _idle_resource_refresh_snapshot(job_id: str) -> Dict[str, Any]:
+    return {
+        "operation_id": None,
+        "job_id": job_id,
+        "status": "idle",
+        "step": "",
+        "started_at": None,
+        "finished_at": None,
+        "error": None,
+    }
+
+
+def create_resource_refresh_record(
+    job_id: str,
+    repo_root: str,
+    log_path: Path,
+) -> Tuple[Dict[str, Any], bool]:
+    """创建刷新任务；同一仓库已有任务时复用，不重复启动 Git。"""
+    started_at = utc_now()
+    operation_id = secrets.token_urlsafe(18)
+    with connect_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        active = conn.execute(
+            """SELECT * FROM resource_refreshes
+               WHERE status='running'
+               ORDER BY started_at DESC LIMIT 1"""
+        ).fetchone()
+        if active:
+            if active["repo_root"] == repo_root:
+                return _resource_refresh_snapshot(active), True
+            raise PipelineError("资源仓库正在刷新，请稍候", HTTPStatus.CONFLICT)
+
+        active_build = conn.execute(
+            """SELECT id FROM builds
+               WHERE status IN ('queued', 'running', 'cancelling')
+               LIMIT 1"""
+        ).fetchone()
+        if active_build:
+            raise PipelineError(
+                "当前有构建任务正在执行或等待中，暂时无法刷新资源仓库",
+                HTTPStatus.CONFLICT,
+            )
+
+        conn.execute(
+            """INSERT INTO resource_refreshes(
+                   operation_id, job_id, repo_root, status, step,
+                   started_at, finished_at, error_message, log_path
+               ) VALUES (?, ?, ?, 'running', ?, ?, NULL, NULL, ?)""",
+            (
+                operation_id,
+                job_id,
+                repo_root,
+                "准备刷新资源仓库",
+                started_at,
+                str(log_path),
+            ),
+        )
+        row = conn.execute(
+            "SELECT * FROM resource_refreshes WHERE operation_id=?",
+            (operation_id,),
+        ).fetchone()
+    assert row is not None
+    return _resource_refresh_snapshot(row), False
+
+
+def update_resource_refresh_record(
+    operation_id: str,
+    *,
+    status: Optional[str] = None,
+    step: Optional[str] = None,
+    finished_at: Optional[str] = None,
+    error_message: Optional[str] = None,
+) -> None:
+    assignments: List[str] = []
+    values: List[Any] = []
+    if status is not None:
+        assignments.append("status=?")
+        values.append(status)
+    if step is not None:
+        assignments.append("step=?")
+        values.append(step)
+    if finished_at is not None:
+        assignments.append("finished_at=?")
+        values.append(finished_at)
+    if error_message is not None:
+        assignments.append("error_message=?")
+        values.append(error_message)
+    if not assignments:
+        return
+    values.append(operation_id)
+    with connect_db() as conn:
+        conn.execute(
+            f"UPDATE resource_refreshes SET {', '.join(assignments)} WHERE operation_id=?",
+            values,
+        )
+
+
+def get_resource_refresh_status(
+    job_id: str,
+    repo_root: str,
+    operation_id: str = "",
+) -> Dict[str, Any]:
+    with connect_db() as conn:
+        row = None
+        if operation_id:
+            row = conn.execute(
+                """SELECT * FROM resource_refreshes
+                   WHERE operation_id=? AND repo_root=?""",
+                (operation_id, repo_root),
+            ).fetchone()
+        if row is None:
+            row = conn.execute(
+                """SELECT * FROM resource_refreshes
+                   WHERE repo_root=? AND status='running'
+                   ORDER BY started_at DESC LIMIT 1""",
+                (repo_root,),
+            ).fetchone()
+    return _resource_refresh_snapshot(row) if row else _idle_resource_refresh_snapshot(job_id)
 class AccountConfigError(RuntimeError):
     """账号配置文件不存在或内容无效。"""
 
@@ -423,6 +576,11 @@ class PathIndex:
             self._cache[job_id] = (now, paths)
             return paths
 
+    def invalidate(self, job_id: str) -> None:
+        """清除指定 Job 的目录索引，使下次搜索重新扫描资源仓库。"""
+        with self._lock:
+            self._cache.pop(job_id, None)
+
     def search(self, job_id: str, query: str, limit: int = 40) -> List[str]:
         query = query.strip().replace("\\", "/").strip("/").lower()
         paths = self.paths(job_id)
@@ -469,6 +627,7 @@ class PipelineError(RuntimeError):
     def __init__(self, message: str, status: int = HTTPStatus.INTERNAL_SERVER_ERROR) -> None:
         super().__init__(message)
         self.status = status
+        self.command_output = ""
 
 
 class BuildCancelled(RuntimeError):
@@ -546,17 +705,29 @@ class BuildControl:
 
 
 def _terminate_process_group(process: subprocess.Popen, force: bool = False) -> None:
-    if process.poll() is not None:
-        return
     try:
         if os.name == "posix":
+            # Git 退出后 SSH 等子进程仍可能存活，不能只检查父进程。
             os.killpg(process.pid, signal.SIGKILL if force else signal.SIGTERM)
-        elif force:
-            process.kill()
-        else:
-            process.terminate()
+        elif process.poll() is None:
+            if force:
+                process.kill()
+            else:
+                process.terminate()
     except (ProcessLookupError, OSError):
         pass
+
+
+def _stop_command_process(process: subprocess.Popen) -> None:
+    """回收命令进程，并清除同一进程组内未响应终止信号的子进程。"""
+    _terminate_process_group(process)
+    try:
+        process.wait(timeout=LOCAL_CANCEL_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        _terminate_process_group(process, force=True)
+        process.wait()
+    finally:
+        _terminate_process_group(process, force=True)
 
 
 class NoRedirectHandler(HTTPRedirectHandler):
@@ -605,72 +776,61 @@ def run_command(
     timeout: int,
     env: Optional[Dict[str, str]] = None,
     cancellation: Optional[BuildControl] = None,
+    retry_git_locks: bool = True,
 ) -> None:
     display = shlex.join(command)
     is_git_command = bool(command) and command[0] == "git"
-    max_attempts = 1 + (GIT_INDEX_LOCK_RETRY_ATTEMPTS if is_git_command else 0)
+    max_attempts = 1 + (GIT_INDEX_LOCK_RETRY_ATTEMPTS if is_git_command and retry_git_locks else 0)
     for attempt in range(1, max_attempts + 1):
         if attempt > 1:
             log.write(
                 f"[Git] 自动重试 {attempt - 1}/{GIT_INDEX_LOCK_RETRY_ATTEMPTS}\n"
             )
-        log.write(f"\n[{step}] $ {display}\n")
+        log.write(f"\n[{utc_now()}] [{step}] $ {display}\n")
         log.flush()
         try:
             output_offset = Path(log.name).stat().st_size
         except (OSError, TypeError):
             output_offset = 0
         try:
-            if cancellation is None:
-                result = subprocess.run(
-                    command,
-                    cwd=str(cwd),
-                    env=env,
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                    check=False,
-                    timeout=timeout,
-                )
-            else:
+            if cancellation:
                 cancellation.raise_if_cancelled()
-                process = subprocess.Popen(
-                    command,
-                    cwd=str(cwd),
-                    env=env,
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=(os.name == "posix"),
-                )
+            process = subprocess.Popen(
+                command,
+                cwd=str(cwd),
+                env=env,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=(os.name == "posix"),
+            )
+            if cancellation:
                 cancellation.attach_process(process)
-                deadline = time.monotonic() + timeout
-                try:
-                    while True:
-                        try:
-                            return_code = process.wait(timeout=0.2)
-                            break
-                        except subprocess.TimeoutExpired:
-                            cancellation.raise_if_cancelled()
-                            if time.monotonic() >= deadline:
-                                _terminate_process_group(process)
-                                try:
-                                    process.wait(timeout=LOCAL_CANCEL_GRACE_SECONDS)
-                                except subprocess.TimeoutExpired:
-                                    _terminate_process_group(process, force=True)
-                                    process.wait()
-                                raise subprocess.TimeoutExpired(command, timeout)
-                    cancellation.raise_if_cancelled()
-                    result = subprocess.CompletedProcess(command, return_code)
-                except BuildCancelled:
-                    log.write(f"[终止] 正在停止当前命令：{display}\n")
-                    log.flush()
-                    _terminate_process_group(process)
+            deadline = time.monotonic() + timeout
+            try:
+                while True:
                     try:
-                        process.wait(timeout=LOCAL_CANCEL_GRACE_SECONDS)
+                        return_code = process.wait(timeout=0.2)
+                        break
                     except subprocess.TimeoutExpired:
-                        _terminate_process_group(process, force=True)
-                        process.wait()
-                    raise
-                finally:
+                        if cancellation:
+                            cancellation.raise_if_cancelled()
+                        if time.monotonic() >= deadline:
+                            log.write(f"[超时] {step}已超过 {timeout} 秒，正在停止命令及其子进程\n")
+                            log.flush()
+                            _stop_command_process(process)
+                            raise subprocess.TimeoutExpired(command, timeout)
+                if cancellation:
+                    cancellation.raise_if_cancelled()
+                result = subprocess.CompletedProcess(command, return_code)
+                if return_code != 0:
+                    _terminate_process_group(process, force=True)
+            except BuildCancelled:
+                log.write(f"[终止] 正在停止当前命令：{display}\n")
+                log.flush()
+                _stop_command_process(process)
+                raise
+            finally:
+                if cancellation:
                     cancellation.detach_process(process)
         except FileNotFoundError as exc:
             raise PipelineError(f"{step}失败：找不到命令 {command[0]}") from exc
@@ -690,7 +850,8 @@ def run_command(
         detail = _log_tail(log)
         suffix = f"：{detail}" if detail else ""
         error = PipelineError(f"{step}失败（退出码 {result.returncode}）{suffix}")
-        if not is_git_command or not has_lock_conflict:
+        error.command_output = command_output
+        if not is_git_command or not has_lock_conflict or not retry_git_locks:
             raise error
 
         log.write(
@@ -1146,6 +1307,117 @@ def wait_for_jenkins(
     raise PipelineError(f"等待 Jenkins 构建结束超时（{JENKINS_BUILD_TIMEOUT_SECONDS} 秒）")
 
 
+def refresh_resource_repository(
+    config: Dict[str, Any],
+    log: TextIO,
+    cancellation: Optional[BuildControl] = None,
+) -> None:
+    """清理资源仓库并同步指定分支，供构建和手动刷新共同使用。"""
+    deadline = time.monotonic() + RESOURCE_REFRESH_TIMEOUT_SECONDS
+    resource_repo_root_value = str(config.get("resource_repo_root", "")).strip()
+    if not resource_repo_root_value:
+        raise PipelineError("资源仓库根路径未配置，请设置环境变量 TP_RES_ROOT")
+    resource_repo_root = Path(resource_repo_root_value)
+    resource_branch = str(config.get("resource_branch", "master")).strip()
+    resource_git_dir = resource_repo_root / ".git"
+    if not resource_repo_root.is_dir():
+        raise PipelineError(f"资源仓库根路径不存在：{resource_repo_root}")
+    if not resource_git_dir.exists():
+        raise PipelineError(f"资源仓库根路径不是 Git 仓库：{resource_repo_root}")
+    if not resource_branch:
+        raise PipelineError("资源仓库主分支未配置")
+
+    command_env = os.environ.copy()
+    command_env["GIT_TERMINAL_PROMPT"] = "0"
+
+    def run_refresh_command(command: List[str], title: str) -> None:
+        if cancellation:
+            cancellation.raise_if_cancelled()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise PipelineError("资源仓库刷新超时（20 分钟）")
+        timeout = remaining if command[1] in ("fetch", "pull") else min(GIT_TIMEOUT_SECONDS, remaining)
+        try:
+            run_command(
+                command, resource_repo_root, log, title, timeout,
+                command_env, cancellation=cancellation, retry_git_locks=False,
+            )
+        except PipelineError as exc:
+            if time.monotonic() >= deadline:
+                raise PipelineError("资源仓库刷新超时（20 分钟）") from exc
+            raise
+        if time.monotonic() >= deadline:
+            raise PipelineError("资源仓库刷新超时（20 分钟）")
+
+    if cancellation:
+        cancellation.raise_if_cancelled()
+    log.write(f"[资源仓库] 清理并更新 {resource_branch} 分支\n")
+    log.write(f"[资源仓库] 本地路径：{resource_repo_root}\n")
+    log.write("[资源仓库] 单次刷新总超时：20 分钟，不自动重试\n")
+    log.flush()
+    clear_stale_git_index_locks(resource_repo_root, log)
+    run_refresh_command(["git", "reset", "--hard"], "清理资源仓库本地修改")
+    run_refresh_command(["git", "clean", "-fd"], "清理资源仓库未跟踪文件")
+    run_refresh_command(
+        ["git", "fetch", "origin", resource_branch],
+        "拉取资源仓库远端分支",
+    )
+    run_refresh_command(
+        ["git", "checkout", "-B", resource_branch, f"origin/{resource_branch}"],
+        "切换资源仓库主分支",
+    )
+    run_refresh_command(
+        ["git", "pull", "--ff-only", "origin", resource_branch],
+        "更新资源仓库主分支",
+    )
+
+
+def resource_refresh_error_message(message: str) -> str:
+    """界面显示简短中文摘要，完整命令输出保留在刷新日志中。"""
+    lower = message.lower()
+    if "Job 不存在" in message:
+        return "所选项目不存在"
+    if "资源仓库刷新超时" in message:
+        return "更新超时（20 分钟），请稍后再试"
+    if "超时" in message:
+        return "操作超时，请稍后再试"
+    if "构建任务正在执行或等待中" in message:
+        return "当前有构建任务，暂时无法刷新"
+    if "资源仓库正在刷新" in message:
+        return "资源仓库正在刷新，请稍候"
+    if "未配置" in message and "根路径" in message:
+        return "资源仓库未配置，请检查服务器配置"
+    if "根路径不存在" in message:
+        return "资源仓库目录不存在"
+    if "不是 Git 仓库" in message or "not a git repository" in lower:
+        return "资源目录不是有效的 Git 仓库"
+    if "找不到命令" in message:
+        return "缺少必要命令，请检查服务器环境"
+    if "index.lock" in lower:
+        return "资源仓库被其他程序占用，请稍后再试"
+    if any(token in lower for token in ("permission denied", "authentication failed", "access denied")):
+        return "仓库访问权限不足，请检查认证配置"
+    if "repository not found" in lower:
+        return "远端仓库不存在或无访问权限"
+    if "couldn't find remote ref" in lower or "主分支未配置" in message:
+        return "资源分支不存在或未配置"
+    if any(token in lower for token in ("could not resolve host", "could not resolve hostname")):
+        return "无法解析仓库地址，请检查网络"
+    if any(token in lower for token in (
+        "early eof", "unexpected disconnect", "remote end hung up", "connection reset",
+        "connection closed", "broken pipe", "recv failure", "send failure",
+        "curl 18", "curl 56", "curl 92",
+    )):
+        return "下载连接中断，请稍后再试"
+    if any(token in lower for token in (
+        "connection timed out", "connection refused", "network is unreachable", "curl 28",
+    )):
+        return "无法连接资源仓库，请检查网络"
+    if "not possible to fast-forward" in lower or "would be overwritten" in lower:
+        return "仓库分支存在冲突，请检查仓库状态"
+    return "请查看刷新日志了解原因"
+
+
 def execute_build_pipeline(
     config: Dict[str, Any],
     resource_paths: List[str],
@@ -1160,7 +1432,6 @@ def execute_build_pipeline(
     if not resource_repo_root_value:
         raise PipelineError("资源仓库根路径未配置，请设置环境变量 TP_RES_ROOT")
     resource_repo_root = Path(resource_repo_root_value)
-    resource_branch = str(config.get("resource_branch", "master")).strip()
     compile_file = project_root / "compile.coffee"
     git_dir = project_root / ".git"
     resource_git_dir = resource_repo_root / ".git"
@@ -1188,51 +1459,7 @@ def execute_build_pipeline(
             cancellation=cancellation,
         )
 
-    if cancellation:
-        cancellation.raise_if_cancelled()
-    log.write(f"[资源仓库] 清理并更新 {resource_branch} 分支\n")
-    log.flush()
-    clear_stale_git_index_locks(resource_repo_root, log)
-    run_pipeline_command(
-        ["git", "reset", "--hard"],
-        resource_repo_root,
-        log,
-        "清理资源仓库本地修改",
-        GIT_TIMEOUT_SECONDS,
-        command_env,
-    )
-    run_pipeline_command(
-        ["git", "clean", "-fd"],
-        resource_repo_root,
-        log,
-        "清理资源仓库未跟踪文件",
-        GIT_TIMEOUT_SECONDS,
-        command_env,
-    )
-    run_pipeline_command(
-        ["git", "fetch", "origin", resource_branch],
-        resource_repo_root,
-        log,
-        "拉取资源仓库远端分支",
-        GIT_TIMEOUT_SECONDS,
-        command_env,
-    )
-    run_pipeline_command(
-        ["git", "checkout", "-B", resource_branch, f"origin/{resource_branch}"],
-        resource_repo_root,
-        log,
-        "切换资源仓库主分支",
-        GIT_TIMEOUT_SECONDS,
-        command_env,
-    )
-    run_pipeline_command(
-        ["git", "pull", "--ff-only", "origin", resource_branch],
-        resource_repo_root,
-        log,
-        "更新资源仓库主分支",
-        GIT_TIMEOUT_SECONDS,
-        command_env,
-    )
+    refresh_resource_repository(config, log, cancellation=cancellation)
 
     log.write(f"[客户端仓库] 清理并更新 {branch} 分支\n")
     log.flush()
@@ -1365,10 +1592,13 @@ class BuildManager:
         self._pending: List[int] = []
         self._controls: Dict[int, BuildControl] = {}
         self._futures: Dict[int, Any] = {}
+        self._resource_refreshing = False
 
     def enqueue(self, build_id: int) -> Dict[str, Any]:
         control = BuildControl(build_id)
         with self._lock:
+            if self._resource_refreshing or self._has_active_resource_refresh():
+                raise PipelineError("资源仓库正在刷新，请等待刷新完成", HTTPStatus.CONFLICT)
             starts_immediately = not self._pending
             self._pending.append(build_id)
             self._controls[build_id] = control
@@ -1385,6 +1615,106 @@ class BuildManager:
         build = get_build_record(build_id)
         assert build is not None
         return build
+
+    def _has_active_resource_refresh(self) -> bool:
+        with connect_db() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM resource_refreshes WHERE status='running' LIMIT 1"
+            ).fetchone()
+        return row is not None
+
+    def refresh_resource_repository(self, job_id: str) -> Dict[str, Any]:
+        """创建或复用后台刷新任务，不等待 Git 命令完成。"""
+        config = JOBS.get(job_id)
+        if not config:
+            raise PipelineError("Job 不存在", HTTPStatus.NOT_FOUND)
+        resource_repo_root = str(config.get("resource_repo_root", "")).strip()
+        if not resource_repo_root:
+            raise PipelineError("资源仓库根路径未配置，请设置服务器配置")
+        repo_root = str(Path(resource_repo_root).resolve())
+        log_path = LOG_DIR / f"resource-refresh-{job_id}.log"
+        with self._lock:
+            if self._resource_refreshing:
+                active = get_resource_refresh_status(job_id, repo_root)
+                if active["status"] == "running":
+                    return active
+                raise PipelineError("资源仓库正在刷新，请稍候", HTTPStatus.CONFLICT)
+            if self._pending:
+                raise PipelineError(
+                    "当前有构建任务正在执行或等待中，暂时无法刷新资源仓库",
+                    HTTPStatus.CONFLICT,
+                )
+            operation, reused = create_resource_refresh_record(job_id, repo_root, log_path)
+            if reused:
+                return operation
+            self._resource_refreshing = True
+            try:
+                self._executor.submit(
+                    self._run_resource_refresh,
+                    job_id,
+                    operation["operation_id"],
+                    repo_root,
+                )
+            except Exception:
+                self._resource_refreshing = False
+                update_resource_refresh_record(
+                    operation["operation_id"],
+                    status="failed",
+                    step="任务启动失败",
+                    finished_at=utc_now(),
+                    error_message="刷新任务启动失败，请查看服务器日志",
+                )
+                raise
+        return operation
+
+    def _run_resource_refresh(self, job_id: str, operation_id: str, repo_root: str) -> None:
+        config = JOBS[job_id]
+        log_path = LOG_DIR / f"resource-refresh-{job_id}.log"
+        try:
+            update_resource_refresh_record(
+                operation_id,
+                step="清理并更新资源仓库",
+            )
+            with log_path.open("w", encoding="utf-8") as log:
+                log.write(f"[{utc_now()}] 开始手动刷新 {job_id} 资源仓库\n")
+                log.flush()
+                refresh_resource_repository(config, log)
+                log.write(f"[{utc_now()}] 资源仓库刷新完成\n")
+                log.flush()
+            if PATH_INDEX is not None:
+                for related_job_id, related_config in JOBS.items():
+                    related_repo_root = str(related_config.get("resource_repo_root", "")).strip()
+                    if related_repo_root and str(Path(related_repo_root).resolve()) == repo_root:
+                        PATH_INDEX.invalidate(related_job_id)
+            update_resource_refresh_record(
+                operation_id,
+                status="success",
+                step="刷新完成",
+                finished_at=utc_now(),
+            )
+        except Exception as exc:
+            error = exc if isinstance(exc, PipelineError) else PipelineError(
+                f"资源仓库刷新失败：{type(exc).__name__}: {exc}"
+            )
+            try:
+                with log_path.open("a", encoding="utf-8") as log:
+                    log.write(f"\n[{utc_now()}] [失败] {error}\n")
+                    log.flush()
+            except OSError:
+                pass
+            user_message = resource_refresh_error_message(
+                str(error) + "\n" + getattr(error, "command_output", "")
+            )
+            update_resource_refresh_record(
+                operation_id,
+                status="failed",
+                step="刷新失败",
+                finished_at=utc_now(),
+                error_message=user_message,
+            )
+        finally:
+            with self._lock:
+                self._resource_refreshing = False
 
     def cancel(self, build_id: int, user: Dict[str, Any]) -> Dict[str, Any]:
         build = get_build_record(build_id)
@@ -1650,6 +1980,10 @@ class AppHandler(BaseHTTPRequestHandler):
                     self._cancel_build(int(parts[2]), user)
                 elif user:
                     self._error(HTTPStatus.NOT_FOUND, "接口不存在")
+            elif path.startswith("/api/jobs/") and path.endswith("/refresh-resources"):
+                user = self._require_user()
+                if user:
+                    self._refresh_resources(path.split("/")[3])
             elif path.startswith("/api/jobs/") and path.endswith("/builds"):
                 user = self._require_user()
                 if user:
@@ -1693,6 +2027,10 @@ class AppHandler(BaseHTTPRequestHandler):
                 search_query = query.get("q", [""])[0][:200]
                 assert PATH_INDEX is not None
                 self._json(HTTPStatus.OK, {"paths": PATH_INDEX.search(job_id, search_query)})
+                return
+            if len(parts) == 5 and parts[3] == "refresh-resources" and parts[4] == "status":
+                operation_id = query.get("operation_id", [""])[0][:200]
+                self._get_resource_refresh_status(job_id, operation_id)
                 return
         self._error(HTTPStatus.NOT_FOUND, "接口不存在")
 
@@ -1794,6 +2132,51 @@ class AppHandler(BaseHTTPRequestHandler):
             self._error(exc.status, str(exc))
             return
         self._json(HTTPStatus.ACCEPTED, {"build": build})
+
+    def _refresh_resources(self, job_id: str) -> None:
+        if job_id not in JOBS:
+            self._error(HTTPStatus.NOT_FOUND, "所选项目不存在")
+            return
+        assert BUILD_MANAGER is not None
+        try:
+            operation = BUILD_MANAGER.refresh_resource_repository(job_id)
+        except PipelineError as exc:
+            self._error(exc.status, resource_refresh_error_message(str(exc) + "\n" + exc.command_output))
+            return
+        except Exception as exc:
+            self._error(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                resource_refresh_error_message(str(exc)),
+            )
+            return
+        self._json(
+            HTTPStatus.ACCEPTED,
+            {
+                "job_id": job_id,
+                "message": "资源仓库刷新任务已创建",
+                **operation,
+            },
+        )
+
+    def _get_resource_refresh_status(self, job_id: str, operation_id: str = "") -> None:
+        config = JOBS[job_id]
+        resource_repo_root = str(config.get("resource_repo_root", "")).strip()
+        if not resource_repo_root:
+            self._json(
+                HTTPStatus.OK,
+                {
+                    **_idle_resource_refresh_snapshot(job_id),
+                    "status": "failed",
+                    "error": "资源仓库未配置，请检查服务器配置",
+                },
+            )
+            return
+        status = get_resource_refresh_status(
+            job_id,
+            str(Path(resource_repo_root).resolve()),
+            operation_id,
+        )
+        self._json(HTTPStatus.OK, status)
 
     def _create_build(self, job_id: str, payload: Dict[str, Any], user: Dict[str, Any]) -> None:
         if job_id not in JOBS:

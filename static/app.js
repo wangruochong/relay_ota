@@ -16,6 +16,11 @@ const state = {
   pathInputComposing: false,
   suppressNextBuildSubmit: false,
   imeSubmitGuardTimer: null,
+  resourceRefreshing: false,
+  resourceRefreshChecking: false,
+  resourceRefreshOperationId: null,
+  resourceRefreshPollTimer: null,
+  buildSubmitting: false,
   pollTimer: null,
   buildFilter: "",
   highlightedBuildId: null,
@@ -32,6 +37,7 @@ const icons = {
   running: '<svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 4v6h-6"/></svg>',
   queued: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
   stop: '<svg viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1"/></svg>',
+  refresh: '<svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.9-4M4 5v4h4M4 13a8 8 0 0 0 14.9 4M20 19v-4h-4"/></svg>',
   chevron: '<svg viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg>',
   folder: '<svg viewBox="0 0 24 24"><path d="M3 6h6l2 2h10v11H3z"/></svg>',
 };
@@ -84,6 +90,7 @@ function toast(message, type = "success") {
 
 function showLogin() {
   clearInterval(state.pollTimer);
+  clearResourceRefreshPolling();
   state.user = null;
   document.querySelector("#app-view").classList.add("hidden");
   document.querySelector("#login-view").classList.remove("hidden");
@@ -126,6 +133,10 @@ function updateWordmarkNavigation(interactive) {
 async function route() {
   closeDrawer();
   clearInterval(state.pollTimer);
+  clearResourceRefreshPolling();
+  state.resourceRefreshing = false;
+  state.resourceRefreshChecking = false;
+  state.resourceRefreshOperationId = null;
   const match = location.pathname.match(/^\/jobs\/([^/]+)$/);
   if (match) {
     updateWordmarkNavigation(true);
@@ -228,6 +239,9 @@ async function renderJob(jobId) {
     ]);
     state.currentJob = jobPayload.job;
     state.builds = buildsPayload.builds;
+    state.resourceRefreshing = false;
+    state.resourceRefreshChecking = true;
+    state.resourceRefreshOperationId = null;
     state.selectedPaths = [];
     state.pathQuery = "";
     state.suggestions = [];
@@ -249,6 +263,7 @@ async function renderJob(jobId) {
     </main>`;
     renderBuildList();
     renderPathRows();
+    await syncResourceRefreshStatus(state.currentJob.id);
     startPolling();
   } catch (error) {
     root.innerHTML = `<main class="page"><div class="empty-state">${escapeHTML(error.message)}</div></main>`;
@@ -276,15 +291,18 @@ function renderPathRows() {
       return `<button id="path-suggestion-${optionIndex}" class="suggestion-item${active ? " is-active" : ""}" type="button" role="option" aria-selected="${active}" data-select-path data-suggestion-index="${optionIndex}" data-path="${escapeHTML(path)}">${icons.folder}<span>${escapeHTML(path)}</span></button>`;
     }).join("")
     : '<div class="suggestion-empty">未找到匹配目录</div>';
-  root.innerHTML = `<div class="path-input-wrap"><span class="input-wrap"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg><input class="path-input" role="combobox" aria-autocomplete="list" aria-expanded="${show}" aria-controls="path-suggestions" ${activeOption ? `aria-activedescendant="${activeOption}"` : ""} value="${escapeHTML(state.pathQuery)}" placeholder="搜索资源目录，如 ResourcesCommon" autocomplete="off" /></span>${show ? `<div id="path-suggestions" class="path-suggestions" role="listbox">${list}</div>` : ""}</div>`;
+  const busy = state.resourceRefreshing || state.resourceRefreshChecking;
+  root.innerHTML = `<div class="path-input-wrap"><div class="path-input-line"><span class="input-wrap${busy ? " is-disabled" : ""}"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg><input class="path-input" role="combobox" aria-autocomplete="list" aria-expanded="${show}" aria-controls="path-suggestions" ${activeOption ? `aria-activedescendant="${activeOption}"` : ""} value="${escapeHTML(state.pathQuery)}" placeholder="搜索资源目录，如 ResourcesCommon" autocomplete="off" ${busy ? "disabled" : ""} /></span><button class="path-refresh-button${state.resourceRefreshing ? " is-refreshing" : ""}" type="button" data-refresh-resources aria-label="手动刷新资源仓库" data-tooltip="手动刷新资源仓库" title="手动刷新资源仓库" ${busy ? "disabled" : ""}>${icons.refresh}</button></div>${show ? `<div id="path-suggestions" class="path-suggestions" role="listbox">${list}</div>` : ""}</div>`;
 
   const selectedRoot = document.querySelector("#selected-paths");
   selectedRoot.innerHTML = state.selectedPaths.length
     ? `<div class="selected-paths"><span class="selected-label">已选择 ${state.selectedPaths.length} 个路径</span><div class="path-chips">${state.selectedPaths.map((path, index) => `<span class="path-chip" title="${escapeHTML(path)}">${icons.folder}<span>${escapeHTML(path)}</span><button type="button" data-remove-selected-path="${index}" title="删除路径" aria-label="删除资源路径 ${escapeHTML(path)}">${icons.failed}</button></span>`).join("")}</div></div>`
     : '<div class="selected-paths is-empty"><span class="selected-empty">尚未选择资源路径</span></div>';
+  setResourceRefreshingUI(busy);
 }
 
 function searchPath(query) {
+  if (state.resourceRefreshing || state.resourceRefreshChecking) return;
   clearTimeout(state.searchTimer);
   state.suggestionsOpen = true;
   state.suggestionCursor = null;
@@ -495,6 +513,14 @@ async function submitBuild(event) {
     state.imeSubmitGuardTimer = null;
     return;
   }
+  if (state.resourceRefreshing || state.resourceRefreshChecking) {
+    toast(
+      state.resourceRefreshing ? "资源仓库正在刷新，请稍候" : "正在检查资源仓库刷新状态，请稍候",
+      "error",
+    );
+    return;
+  }
+  if (state.buildSubmitting) return;
   const resourcePaths = [...state.selectedPaths];
   if (!resourcePaths.length) {
     const hasInput = Boolean(state.pathQuery.trim());
@@ -507,9 +533,8 @@ async function submitBuild(event) {
     document.querySelector(".path-input")?.focus();
     return;
   }
-  const button = document.querySelector("#build-submit");
-  button.disabled = true;
-  button.textContent = "正在创建任务…";
+  state.buildSubmitting = true;
+  setResourceRefreshingUI(false);
   try {
     const payload = await api(`/api/jobs/${encodeURIComponent(state.currentJob.id)}/builds`, {
       method: "POST",
@@ -530,8 +555,141 @@ async function submitBuild(event) {
     }
     toast(error.message, "error");
   } finally {
-    button.disabled = false;
-    button.innerHTML = "开始构建 <span>→</span>";
+    state.buildSubmitting = false;
+    setResourceRefreshingUI(state.resourceRefreshing);
+  }
+}
+
+function setResourceRefreshingUI(refreshing) {
+  const input = document.querySelector(".path-input");
+  const inputWrap = document.querySelector(".path-input-wrap .input-wrap");
+  const refreshButton = document.querySelector("[data-refresh-resources]");
+  const submitButton = document.querySelector("#build-submit");
+  if (input) input.disabled = refreshing;
+  if (inputWrap) inputWrap.classList.toggle("is-disabled", refreshing);
+  if (refreshButton) {
+    refreshButton.disabled = refreshing || state.buildSubmitting;
+    refreshButton.classList.toggle("is-refreshing", refreshing);
+    refreshButton.innerHTML = icons.refresh;
+  }
+  if (submitButton) {
+    submitButton.disabled = refreshing || state.buildSubmitting;
+    submitButton.innerHTML = state.resourceRefreshing ? "刷新中…"
+      : state.resourceRefreshChecking ? "检查中…"
+      : state.buildSubmitting ? "正在创建任务…" : "开始构建 <span>→</span>";
+  }
+}
+
+function resourceRefreshFailureReason(error) {
+  if (error.payload?.error) return error.payload.error;
+  const message = String(error.message || "");
+  if (message.includes("登录")) return message;
+  if (/failed to fetch|load failed|networkerror|network request failed/i.test(message)) {
+    return "无法连接服务器，请检查网络";
+  }
+  return "请求未完成，请稍后再试";
+}
+
+function clearResourceRefreshPolling() {
+  clearInterval(state.resourceRefreshPollTimer);
+  state.resourceRefreshPollTimer = null;
+}
+
+function resourceRefreshStatusPath(jobId, operationId = "") {
+  const suffix = operationId ? `?operation_id=${encodeURIComponent(operationId)}` : "";
+  return `/api/jobs/${encodeURIComponent(jobId)}/refresh-resources/status${suffix}`;
+}
+
+function finishResourceRefresh(payload, jobId, wasOpen = false, showResult = true) {
+  clearResourceRefreshPolling();
+  state.resourceRefreshing = false;
+  state.resourceRefreshChecking = false;
+  state.resourceRefreshOperationId = null;
+  setResourceRefreshingUI(false);
+  if (payload.status === "success") {
+    if (showResult) toast("资源仓库刷新成功");
+    if (state.currentJob?.id === jobId && (state.pathQuery.trim() || wasOpen)) {
+      searchPath(state.pathQuery);
+    }
+  } else if (payload.status === "failed" && showResult) {
+    toast(`刷新失败：${payload.error || "请查看刷新日志了解原因"}`, "error");
+  }
+}
+
+function startResourceRefreshPolling(jobId, operationId, wasOpen = false) {
+  clearResourceRefreshPolling();
+  state.resourceRefreshPollTimer = window.setInterval(async () => {
+    if (state.currentJob?.id !== jobId) {
+      clearResourceRefreshPolling();
+      return;
+    }
+    try {
+      const payload = await api(resourceRefreshStatusPath(jobId, operationId));
+      if (payload.status === "running") return;
+      finishResourceRefresh(payload, jobId, wasOpen, true);
+    } catch (_error) {
+      // 状态查询失败时保留刷新状态，下一轮继续尝试。
+    }
+  }, 1500);
+}
+
+async function syncResourceRefreshStatus(jobId) {
+  clearResourceRefreshPolling();
+  state.resourceRefreshChecking = true;
+  setResourceRefreshingUI(true);
+  try {
+    const payload = await api(resourceRefreshStatusPath(jobId));
+    if (state.currentJob?.id !== jobId) return;
+    if (payload.status === "running") {
+      state.resourceRefreshing = true;
+      state.resourceRefreshChecking = false;
+      state.resourceRefreshOperationId = payload.operation_id;
+      renderPathRows();
+      startResourceRefreshPolling(jobId, payload.operation_id, false);
+      return;
+    }
+    finishResourceRefresh(payload, jobId, false, false);
+  } catch (_error) {
+    if (state.currentJob?.id !== jobId) return;
+    state.resourceRefreshing = false;
+    state.resourceRefreshChecking = false;
+    state.resourceRefreshOperationId = null;
+    setResourceRefreshingUI(false);
+    toast("刷新状态获取失败，请稍后重试", "error");
+  }
+}
+
+async function refreshResources() {
+  if (state.resourceRefreshing || state.resourceRefreshChecking || state.buildSubmitting || !state.currentJob) return;
+  const jobId = state.currentJob.id;
+  const wasOpen = state.suggestionsOpen;
+  clearTimeout(state.searchTimer);
+  state.searchVersion += 1;
+  state.suggestions = [];
+  state.suggestionsOpen = false;
+  state.suggestionCursor = null;
+  state.resourceRefreshing = true;
+  renderPathRows();
+  try {
+    const payload = await api(`/api/jobs/${encodeURIComponent(jobId)}/refresh-resources`, {
+      method: "POST",
+      body: "{}",
+    });
+    if (payload.status === "running") {
+      state.resourceRefreshing = true;
+      state.resourceRefreshChecking = false;
+      state.resourceRefreshOperationId = payload.operation_id;
+      renderPathRows();
+      startResourceRefreshPolling(jobId, payload.operation_id, wasOpen);
+      return;
+    }
+    finishResourceRefresh(payload, jobId, wasOpen, true);
+  } catch (error) {
+    state.resourceRefreshing = false;
+    state.resourceRefreshChecking = false;
+    state.resourceRefreshOperationId = null;
+    setResourceRefreshingUI(false);
+    toast(`刷新失败：${resourceRefreshFailureReason(error)}`, "error");
   }
 }
 
@@ -723,6 +881,13 @@ document.addEventListener("click", event => {
   }
   if (event.target.closest("#cancel-build-confirm")) {
     confirmCancelBuild();
+    return;
+  }
+  const refreshButton = event.target.closest("[data-refresh-resources]");
+  if (refreshButton) {
+    event.preventDefault();
+    event.stopPropagation();
+    refreshResources();
     return;
   }
   if (!event.target.closest(".path-input-wrap")) closePathSuggestions();
