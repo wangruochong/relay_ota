@@ -47,6 +47,12 @@
       "name": "徐英豪",
       "password": "88888888",
       "enabled": true
+    },
+    {
+      "account": "fengchi",
+      "name": "冯驰",
+      "password": "88888888",
+      "enabled": true
     }
   ]
 }
